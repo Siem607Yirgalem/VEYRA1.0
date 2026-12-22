@@ -1,0 +1,2553 @@
+openapi: 3.0.3
+info:
+  title: Veyra API
+  version: 1.0.0
+  description: |
+    REST and realtime API for **Veyra** — a complete messaging platform with direct and group chats,
+    file sharing, WebRTC calling, notifications and an admin console.
+
+    ## Authentication
+    Veyra uses opaque session tokens stored in an **httpOnly, SameSite=Lax cookie** named `veyra_session`.
+    Register or sign in to receive the cookie. `GET /api/auth/me` returns the active session, the signed-in
+    user and a per-session **CSRF token**.
+
+    ## CSRF protection
+    Every mutating request (`POST`, `PUT`, `PATCH`, `DELETE`) made with a session cookie must include the
+    header `X-CSRF-Token` with the token returned by register, login or `GET /api/auth/me`. Requests carrying
+    a browser `Origin` header must come from an allowed origin (`APP_URL`, `CLIENT_URL` or the same host).
+
+    ## Errors
+    Errors use a consistent envelope: `{ "error": { "code": "MACHINE_CODE", "message": "Human readable text", "details": {} } }`.
+
+    ## Realtime
+    Socket.IO is served on the same origin at `/socket.io` and authenticates with the same session cookie.
+    Key events: `message:new`, `message:updated`, `message:deleted`, `message:receipts`, `message:reactions`,
+    `typing:update`, `presence:update`, `conversation:new`, `conversation:read`, `conversation:removed`,
+    `notifications:new`, `friend:request`, `friend:request:update`, `call:incoming`, `call:peer-joined`,
+    `call:peer-left`, `call:ended`, `webrtc:offer`, `webrtc:answer`, `webrtc:ice` and `admin:refresh`.
+
+    ## Interactive testing
+    Because authentication relies on a browser cookie, use the **Authorize** button is not required —
+    sign in through the web app in the same browser and Swagger UI will send the cookie automatically.
+    Remember to copy the `csrfToken` from `GET /api/auth/me` into the `X-CSRF-Token` header for mutations.
+servers:
+  - url: http://localhost:4000
+    description: Local API server (also serves the production SPA build)
+  - url: http://localhost:5173
+    description: Vite dev server (proxies /api and /socket.io to port 4000)
+tags:
+  - name: System
+    description: Health checks and public configuration
+  - name: Auth
+    description: Registration, sign-in, email verification and password reset
+  - name: Users
+    description: Profiles, settings, sessions and people discovery
+  - name: Contacts
+    description: Friends, requests and blocking
+  - name: Invitations
+    description: Personal invite links and group invite acceptance
+  - name: Conversations
+    description: Direct chats, messages, search, pins and media
+  - name: Messages
+    description: Editing, deleting, reactions, pinning and forwarding
+  - name: Groups
+    description: Group chats, members, roles and invite links
+  - name: Uploads
+    description: File uploads, attachments and private downloads
+  - name: Notifications
+    description: In-app notifications and Web Push
+  - name: Calls
+    description: Call history (signaling happens over Socket.IO)
+  - name: Reports
+    description: Reporting members and messages
+  - name: Admin
+    description: Moderation and platform administration (ADMIN and MODERATOR roles)
+security:
+  - cookieAuth: []
+paths:
+  /api/health:
+    get:
+      tags: [System]
+      summary: Service health check
+      security: []
+      responses:
+        '200':
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [ok, degraded] }
+                  database: { type: boolean }
+                  uptimeSeconds: { type: integer }
+                  timestamp: { type: string, format: date-time }
+        '503':
+          description: Database is unreachable
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/config:
+    get:
+      tags: [System]
+      summary: Public client configuration
+      description: Runtime limits, enabled features, upload rules, ICE servers and (in development) demo accounts.
+      security: []
+      responses:
+        '200':
+          description: Public configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  appName: { type: string, example: Veyra }
+                  tagline: { type: string }
+                  registrationEnabled: { type: boolean }
+                  maintenanceMode: { type: boolean }
+                  maintenanceMessage: { type: string }
+                  maxUploadMb: { type: integer }
+                  maxTotalUploadMb: { type: integer }
+                  maxUploadFiles: { type: integer }
+                  allowedExtensions: { type: array, items: { type: string } }
+                  pushEnabled: { type: boolean }
+                  vapidPublicKey: { type: string, nullable: true }
+                  demoMode: { type: boolean }
+                  demoAccounts: { type: array, items: { type: object } }
+                  groupCallsEnabled: { type: boolean }
+                  allowGroupCreation: { type: boolean }
+                  maxGroupCallParticipants: { type: integer }
+                  iceServers: { type: array, items: { type: object } }
+  /api/auth/register:
+    post:
+      tags: [Auth]
+      summary: Create an account
+      description: Creates the account, signs the user in (sets the session cookie) and sends a verification email. In development the verification link is returned as `devVerificationUrl`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, username, email, password]
+              properties:
+                name: { type: string, minLength: 2, maxLength: 80 }
+                username: { type: string, pattern: '^[a-z0-9_]{3,30}$' }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 10, maxLength: 128, description: At least one letter and one number }
+                inviteCode: { type: string, nullable: true }
+      responses:
+        '201':
+          description: Account created and signed in
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+                  csrfToken: { type: string }
+                  devVerificationUrl: { type: string }
+                  emailDelivery: { type: string, enum: [smtp, outbox, unconfigured] }
+        '403':
+          description: Registration is disabled (`REGISTRATION_DISABLED`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: Email or username already taken (`EMAIL_TAKEN`, `USERNAME_TAKEN`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '503': { $ref: '#/components/responses/Maintenance' }
+  /api/auth/login:
+    post:
+      tags: [Auth]
+      summary: Sign in with email and password
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        '200':
+          description: Signed in
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+                  csrfToken: { type: string }
+        '401':
+          description: Invalid credentials (`INVALID_CREDENTIALS`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403':
+          description: Account suspended or deactivated (`ACCOUNT_SUSPENDED`, `ACCOUNT_DEACTIVATED`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '429':
+          description: Too many failed attempts (`TOO_MANY_ATTEMPTS`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Sign out of the current session
+      responses:
+        '200':
+          description: Signed out
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/auth/me:
+    get:
+      tags: [Auth]
+      summary: Get the signed-in user, CSRF token and session id
+      responses:
+        '200':
+          description: Current session
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+                  csrfToken: { type: string }
+                  sessionId: { type: string }
+                  counts:
+                    type: object
+                    properties:
+                      unreadNotifications: { type: integer }
+                      pendingRequests: { type: integer }
+                      unreadMessages: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/auth/verify-email:
+    post:
+      tags: [Auth]
+      summary: Verify an email address with a token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+      responses:
+        '200':
+          description: Email verified
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  message: { type: string }
+        '400':
+          description: Invalid or expired token (`INVALID_TOKEN`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/auth/resend-verification:
+    post:
+      tags: [Auth]
+      summary: Resend the verification email
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        '200':
+          description: Always succeeds to avoid account enumeration
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  message: { type: string }
+                  devVerificationUrl: { type: string }
+  /api/auth/forgot-password:
+    post:
+      tags: [Auth]
+      summary: Request a password reset link
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        '200':
+          description: Always succeeds to avoid account enumeration
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  message: { type: string }
+                  devResetUrl: { type: string }
+  /api/auth/reset-password:
+    post:
+      tags: [Auth]
+      summary: Set a new password with a reset token
+      description: Revokes every active session for the account.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, password]
+              properties:
+                token: { type: string }
+                password: { type: string, minLength: 10 }
+      responses:
+        '200':
+          description: Password updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  message: { type: string }
+        '400':
+          description: Invalid or expired token (`INVALID_TOKEN`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/users/search:
+    get:
+      tags: [Users]
+      summary: Search people by name, username or email
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Matching users (blocked users are excluded in both directions)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  users: { type: array, items: { $ref: '#/components/schemas/User' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /api/users/suggestions:
+    get:
+      tags: [Users]
+      summary: Suggested people to add (friends of friends)
+      responses:
+        '200':
+          description: Suggestions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  users: { type: array, items: { $ref: '#/components/schemas/User' } }
+  /api/users/recent:
+    get:
+      tags: [Users]
+      summary: People you recently chatted with
+      responses:
+        '200':
+          description: Recently contacted users
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  users: { type: array, items: { $ref: '#/components/schemas/User' } }
+  /api/users/me:
+    patch:
+      tags: [Users]
+      summary: Update your profile
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, minLength: 2, maxLength: 80 }
+                username: { type: string, pattern: '^[a-z0-9_]{3,30}$' }
+                bio: { type: string, maxLength: 300, nullable: true }
+      responses:
+        '200':
+          description: Updated profile
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+        '409':
+          description: Username taken (`USERNAME_TAKEN`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/users/me/settings:
+    patch:
+      tags: [Users]
+      summary: Update notification, privacy and appearance settings
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Settings' }
+      responses:
+        '200':
+          description: Updated settings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  settings: { $ref: '#/components/schemas/Settings' }
+  /api/users/me/password:
+    post:
+      tags: [Users]
+      summary: Change your password
+      description: Revokes all other sessions; the current session stays signed in.
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentPassword, newPassword]
+              properties:
+                currentPassword: { type: string }
+                newPassword: { type: string, minLength: 10 }
+      responses:
+        '200':
+          description: Password changed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+        '400':
+          description: Current password is incorrect (`INVALID_PASSWORD`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/users/me/avatar:
+    post:
+      tags: [Users]
+      summary: Upload a profile photo
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        '200':
+          description: Avatar updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+        '415':
+          description: Unsupported image type (`UNSUPPORTED_FILE_TYPE`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    delete:
+      tags: [Users]
+      summary: Remove your profile photo
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      responses:
+        '200':
+          description: Avatar removed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+  /api/users/me/deactivate:
+    post:
+      tags: [Users]
+      summary: Deactivate your own account
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: { type: string }
+      responses:
+        '200':
+          description: Account deactivated and signed out
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+  /api/users/me/sessions:
+    get:
+      tags: [Users]
+      summary: List active sessions (devices)
+      responses:
+        '200':
+          description: Active sessions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sessions: { type: array, items: { $ref: '#/components/schemas/Session' } }
+    delete:
+      tags: [Users]
+      summary: Sign out of all other sessions
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      responses:
+        '200':
+          description: Sessions revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  revoked: { type: integer }
+  /api/users/me/sessions/{id}:
+    delete:
+      tags: [Users]
+      summary: Revoke a specific session
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Session revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  current: { type: boolean }
+  /api/users/me/online-status:
+    get:
+      tags: [Users]
+      summary: Online status for your contacts
+      responses:
+        '200':
+          description: Online user ids
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  online: { type: array, items: { type: string } }
+  /api/users/{username}:
+    get:
+      tags: [Users]
+      summary: Get a public profile by username
+      parameters:
+        - name: username
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Public profile including relationship flags
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/User' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/contacts:
+    get:
+      tags: [Contacts]
+      summary: List your contacts
+      responses:
+        '200':
+          description: Contacts sorted by online status then name
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  contacts: { type: array, items: { $ref: '#/components/schemas/User' } }
+  /api/contacts/requests:
+    get:
+      tags: [Contacts]
+      summary: List pending incoming and outgoing friend requests
+      responses:
+        '200':
+          description: Pending requests
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  incoming: { type: array, items: { $ref: '#/components/schemas/FriendRequest' } }
+                  outgoing: { type: array, items: { $ref: '#/components/schemas/FriendRequest' } }
+    post:
+      tags: [Contacts]
+      summary: Send a friend request
+      description: 'If the other person already sent you a pending request, the friendship is created immediately (`autoAccepted: true`).'
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                userId: { type: string }
+                username: { type: string }
+      responses:
+        '200':
+          description: Reverse request auto-accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  autoAccepted: { type: boolean }
+                  contact: { $ref: '#/components/schemas/User' }
+        '201':
+          description: Request sent
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  autoAccepted: { type: boolean }
+                  request: { type: object }
+        '403':
+          description: Blocked relationship (`BLOCKED`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: Already contacts or request exists (`ALREADY_CONTACTS`, `REQUEST_EXISTS`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/contacts/requests/{id}/accept:
+    post:
+      tags: [Contacts]
+      summary: Accept a friend request
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      responses:
+        '200':
+          description: Request accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  contact: { $ref: '#/components/schemas/User' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/contacts/requests/{id}/reject:
+    post:
+      tags: [Contacts]
+      summary: Decline a friend request
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      responses:
+        '200':
+          description: Request declined
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+  /api/contacts/requests/{id}:
+    delete:
+      tags: [Contacts]
+      summary: Cancel your own outgoing friend request
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      responses:
+        '200':
+          description: Request cancelled
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+  /api/contacts/blocked:
+    get:
+      tags: [Contacts]
+      summary: List people you have blocked
+      responses:
+        '200':
+          description: Blocked users
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  users: { type: array, items: { $ref: '#/components/schemas/User' } }
+  /api/contacts/{userId}:
+    delete:
+      tags: [Contacts]
+      summary: Remove a contact
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/UserIdPath' }
+      responses:
+        '200':
+          description: Contact removed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/contacts/{userId}/block:
+    post:
+      tags: [Contacts]
+      summary: Block a user
+      description: Removes any friendship or pending request between you and hides both profiles from search.
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/UserIdPath' }
+      responses:
+        '200':
+          description: User blocked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+    delete:
+      tags: [Contacts]
+      summary: Unblock a user
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/UserIdPath' }
+      responses:
+        '200':
+          description: User unblocked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+  /api/invitations:
+    post:
+      tags: [Invitations]
+      summary: Create a personal invite link
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email: { type: string, format: email, description: Optional address to email the invite to }
+      responses:
+        '201':
+          description: Invitation created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invitation: { $ref: '#/components/schemas/Invitation' }
+                  devEmailUrl: { type: string }
+    get:
+      tags: [Invitations]
+      summary: List your personal invite links
+      responses:
+        '200':
+          description: Invitations
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invitations: { type: array, items: { $ref: '#/components/schemas/Invitation' } }
+  /api/invitations/{id}:
+    delete:
+      tags: [Invitations]
+      summary: Revoke an invite link
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      responses:
+        '200':
+          description: Invitation revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+  /api/invitations/{code}:
+    get:
+      tags: [Invitations]
+      summary: Preview an invite link (public)
+      security: []
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Invite details and validity
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invite:
+                    type: object
+                    properties:
+                      code: { type: string }
+                      type: { type: string, enum: [REGISTRATION, GROUP] }
+                      valid: { type: boolean }
+                      expired: { type: boolean }
+                      exhausted: { type: boolean }
+                      expiresAt: { type: string, format: date-time, nullable: true }
+                      inviter:
+                        type: object
+                        properties:
+                          name: { type: string }
+                          username: { type: string }
+                          avatarUrl: { type: string, nullable: true }
+                      group:
+                        type: object
+                        nullable: true
+                        properties:
+                          name: { type: string }
+                          description: { type: string, nullable: true }
+                          avatarUrl: { type: string, nullable: true }
+                          memberCount: { type: integer }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/invitations/{code}/accept:
+    post:
+      tags: [Invitations]
+      summary: Accept an invite link
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - name: code
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Invite accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  type: { type: string, enum: [REGISTRATION, GROUP] }
+                  connected: { type: boolean }
+                  alreadyConnected: { type: boolean }
+                  conversationId: { type: string, nullable: true }
+                  alreadyMember: { type: boolean }
+        '410':
+          description: Invite expired, revoked or used up (`INVITE_EXPIRED`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/conversations:
+    get:
+      tags: [Conversations]
+      summary: List your conversations
+      responses:
+        '200':
+          description: Conversations sorted by pin then latest activity
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  conversations: { type: array, items: { $ref: '#/components/schemas/Conversation' } }
+  /api/conversations/direct:
+    post:
+      tags: [Conversations]
+      summary: Start (or fetch) a direct conversation
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [userId]
+              properties:
+                userId: { type: string }
+      responses:
+        '200':
+          description: Existing conversation
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  conversation: { $ref: '#/components/schemas/Conversation' }
+        '201':
+          description: Conversation created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  conversation: { $ref: '#/components/schemas/Conversation' }
+        '403':
+          description: Recipient cannot be messaged (`NOT_CONTACTS`, `BLOCKED`, `YOU_BLOCKED_USER`, `RECIPIENT_UNAVAILABLE`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/conversations/{id}:
+    get:
+      tags: [Conversations]
+      summary: Get a conversation you belong to
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '200':
+          description: Conversation
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  conversation: { $ref: '#/components/schemas/Conversation' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/conversations/{id}/settings:
+    patch:
+      tags: [Conversations]
+      summary: Pin or mute a conversation for yourself
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                isPinned: { type: boolean }
+                isMuted: { type: boolean }
+      responses:
+        '200':
+          description: Updated settings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  conversationId: { type: string }
+                  isPinned: { type: boolean }
+                  isMuted: { type: boolean }
+  /api/conversations/{id}/read:
+    post:
+      tags: [Conversations]
+      summary: Mark a conversation as read
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      responses:
+        '200':
+          description: Marked as read
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  conversationId: { type: string }
+                  readAt: { type: string, format: date-time }
+  /api/conversations/{id}/messages:
+    get:
+      tags: [Conversations]
+      summary: Load messages (paginated)
+      parameters:
+        - { $ref: '#/components/parameters/IdPath' }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 40, maximum: 100 }
+        - name: before
+          in: query
+          description: Load messages older than this message id
+          schema: { type: string }
+        - name: around
+          in: query
+          description: Load a window of messages around this message id (used to jump to a message)
+          schema: { type: string }
+      responses:
+        '200':
+          description: Page of messages in chronological order
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  messages: { type: array, items: { $ref: '#/components/schemas/Message' } }
+                  hasMoreBefore: { type: boolean }
+                  hasMoreAfter: { type: boolean }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [Conversations]
+      summary: Send a message
+      description: Supports plain text, uploaded attachments, replies and idempotent retries via `clientMessageId`.
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                content: { type: string, maxLength: 4000 }
+                clientMessageId: { type: string, description: Deduplicates retries from the same client }
+                replyToId: { type: string }
+                attachmentIds: { type: array, items: { type: string }, maxItems: 10 }
+      responses:
+        '201':
+          description: Message created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { $ref: '#/components/schemas/Message' }
+                  deduplicated: { type: boolean }
+        '200':
+          description: Duplicate `clientMessageId` — the original message is returned
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { $ref: '#/components/schemas/Message' }
+                  deduplicated: { type: boolean }
+        '403':
+          description: Not allowed to message this recipient (`NOT_CONTACTS`, `BLOCKED`, `YOU_BLOCKED_USER`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: Validation problem (`EMPTY_MESSAGE`, `MESSAGE_TOO_LONG`, `INVALID_ATTACHMENT`, …)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/conversations/{id}/messages/search:
+    get:
+      tags: [Conversations]
+      summary: Search messages in a conversation
+      parameters:
+        - { $ref: '#/components/parameters/IdPath' }
+        - name: q
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Matching messages (newest first, up to 50)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        content: { type: string }
+                        senderId: { type: string }
+                        senderName: { type: string }
+                        createdAt: { type: string, format: date-time }
+  /api/conversations/{id}/pinned:
+    get:
+      tags: [Conversations]
+      summary: List pinned messages in a conversation
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '200':
+          description: Pinned messages
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  messages: { type: array, items: { $ref: '#/components/schemas/Message' } }
+  /api/conversations/{id}/media:
+    get:
+      tags: [Conversations]
+      summary: List shared media and files in a conversation
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '200':
+          description: Media items
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        messageId: { type: string }
+                        senderId: { type: string }
+                        kind: { type: string, enum: [IMAGE, VIDEO, AUDIO, DOCUMENT] }
+                        fileName: { type: string }
+                        mimeType: { type: string }
+                        size: { type: integer }
+                        url: { type: string }
+                        thumbnailUrl: { type: string, nullable: true }
+                        createdAt: { type: string, format: date-time }
+  /api/messages/{id}:
+    patch:
+      tags: [Messages]
+      summary: Edit your own message
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              properties:
+                content: { type: string, maxLength: 4000 }
+      responses:
+        '200':
+          description: Message updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { $ref: '#/components/schemas/Message' }
+        '403':
+          description: Not the author (`FORBIDDEN`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '409':
+          description: Message was deleted (`MESSAGE_DELETED`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+    delete:
+      tags: [Messages]
+      summary: Delete your own message
+      description: The message is tombstoned for everyone and disappears from previews.
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      responses:
+        '200':
+          description: Message deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { $ref: '#/components/schemas/Message' }
+  /api/messages/{id}/reactions:
+    post:
+      tags: [Messages]
+      summary: Toggle a reaction on a message
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [emoji]
+              properties:
+                emoji: { type: string, maxLength: 16 }
+      responses:
+        '200':
+          description: Updated reactions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  messageId: { type: string }
+                  conversationId: { type: string }
+                  reactions: { type: array, items: { $ref: '#/components/schemas/Reaction' } }
+  /api/messages/{id}/pin:
+    post:
+      tags: [Messages]
+      summary: Pin or unpin a message
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pinned]
+              properties:
+                pinned: { type: boolean }
+      responses:
+        '200':
+          description: Message updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { $ref: '#/components/schemas/Message' }
+  /api/messages/{id}/forward:
+    post:
+      tags: [Messages]
+      summary: Forward a message to one or more conversations
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [conversationIds]
+              properties:
+                conversationIds: { type: array, items: { type: string }, minItems: 1 }
+      responses:
+        '200':
+          description: Forwarded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  messages: { type: array, items: { $ref: '#/components/schemas/Message' } }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/groups:
+    post:
+      tags: [Groups]
+      summary: Create a group chat
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, memberIds]
+              properties:
+                name: { type: string, minLength: 2, maxLength: 80 }
+                description: { type: string, maxLength: 300 }
+                memberIds: { type: array, items: { type: string }, minItems: 1, description: Must be your contacts }
+      responses:
+        '201':
+          description: Group created (creator becomes OWNER)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  conversation: { $ref: '#/components/schemas/Conversation' }
+                  groupId: { type: string }
+        '403':
+          description: Group creation disabled (`GROUP_CREATION_DISABLED`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/groups/{id}:
+    patch:
+      tags: [Groups]
+      summary: Update group details and permissions
+      description: Requires group admin (or any member when `onlyAdminsCanEdit` is off).
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, minLength: 2, maxLength: 80 }
+                description: { type: string, maxLength: 300 }
+                onlyAdminsCanEdit: { type: boolean }
+                onlyAdminsCanAddMembers: { type: boolean }
+      responses:
+        '200':
+          description: Group updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  conversation: { $ref: '#/components/schemas/Conversation' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/groups/{id}/members:
+    get:
+      tags: [Groups]
+      summary: List group members
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '200':
+          description: Members ordered by role (OWNER, ADMIN, MEMBER)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  members: { type: array, items: { $ref: '#/components/schemas/GroupMember' } }
+    post:
+      tags: [Groups]
+      summary: Add contacts to a group
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [userIds]
+              properties:
+                userIds: { type: array, items: { type: string } }
+      responses:
+        '200':
+          description: Members added
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  added: { type: integer }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/groups/{id}/members/{userId}:
+    delete:
+      tags: [Groups]
+      summary: Remove a member from a group
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+        - { $ref: '#/components/parameters/UserIdPath' }
+      responses:
+        '200':
+          description: Member removed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    patch:
+      tags: [Groups]
+      summary: Promote or demote a group admin (owner only)
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+        - { $ref: '#/components/parameters/UserIdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role: { type: string, enum: [ADMIN, MEMBER] }
+      responses:
+        '200':
+          description: Role updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+        '422':
+          description: The owner's role cannot be changed (`CANNOT_CHANGE_OWNER`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/groups/{id}/leave:
+    post:
+      tags: [Groups]
+      summary: Leave a group
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      responses:
+        '200':
+          description: Left the group
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+  /api/groups/{id}/invites:
+    post:
+      tags: [Groups]
+      summary: Create a group invite link
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      responses:
+        '201':
+          description: Invite created (valid 7 days, up to 100 uses)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invite: { $ref: '#/components/schemas/Invitation' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    get:
+      tags: [Groups]
+      summary: List active group invite links
+      parameters: [{ $ref: '#/components/parameters/IdPath' }]
+      responses:
+        '200':
+          description: Active invites
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  invites: { type: array, items: { $ref: '#/components/schemas/Invitation' } }
+  /api/groups/{id}/invites/{inviteId}:
+    delete:
+      tags: [Groups]
+      summary: Revoke a group invite link
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+        - name: inviteId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Invite revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+  /api/groups/{id}/avatar:
+    post:
+      tags: [Groups]
+      summary: Upload a group photo
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file: { type: string, format: binary }
+      responses:
+        '200':
+          description: Group photo updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  conversation: { $ref: '#/components/schemas/Conversation' }
+  /api/uploads:
+    post:
+      tags: [Uploads]
+      summary: Upload files to attach to messages
+      description: |
+        Accepts up to `UPLOAD_MAX_FILES` files per request. Each file must use an allowed extension, match its
+        declared type (magic-byte verification), and stay within the runtime upload limit. Images are resized
+        into thumbnails with `sharp`. Uploaded files are private until attached and can only be downloaded by
+        members of the conversation they were sent to.
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                files:
+                  type: array
+                  items: { type: string, format: binary }
+      responses:
+        '201':
+          description: Uploaded files
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  files: { type: array, items: { $ref: '#/components/schemas/UploadFile' } }
+        '413':
+          description: File or total upload too large (`FILE_TOO_LARGE`, `UPLOAD_TOO_LARGE`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '415':
+          description: Unsupported file type or content mismatch (`UNSUPPORTED_FILE_TYPE`, `FILE_CONTENT_MISMATCH`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: No files provided (`NO_FILES`) or file failed malware scan (`FILE_INFECTED`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/files/{id}:
+    get:
+      tags: [Uploads]
+      summary: Download a private file
+      description: Allowed for the uploader, members of conversations the file was shared in, group avatars for members and staff. Append `?download=1` to force a download and `?thumb=1` for image thumbnails.
+      parameters:
+        - { $ref: '#/components/parameters/IdPath' }
+        - name: download
+          in: query
+          schema: { type: string, enum: ['1'] }
+        - name: thumb
+          in: query
+          schema: { type: string, enum: ['1'] }
+      responses:
+        '200':
+          description: File content
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/notifications:
+    get:
+      tags: [Notifications]
+      summary: List notifications (newest first)
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 25, maximum: 50 }
+        - name: cursor
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: Notifications page
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  notifications: { type: array, items: { $ref: '#/components/schemas/Notification' } }
+                  nextCursor: { type: string, nullable: true }
+                  unreadCount: { type: integer }
+  /api/notifications/read-all:
+    post:
+      tags: [Notifications]
+      summary: Mark every notification as read
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      responses:
+        '200':
+          description: All notifications read
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+  /api/notifications/{id}/read:
+    post:
+      tags: [Notifications]
+      summary: Mark one notification as read
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      responses:
+        '200':
+          description: Notification read
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+  /api/notifications/{id}:
+    delete:
+      tags: [Notifications]
+      summary: Delete a notification
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      responses:
+        '200':
+          description: Notification deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+  /api/push/public-key:
+    get:
+      tags: [Notifications]
+      summary: Get the VAPID public key for Web Push
+      responses:
+        '200':
+          description: Public key (null when push is not configured)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  publicKey: { type: string, nullable: true }
+                  enabled: { type: boolean }
+  /api/push/subscribe:
+    post:
+      tags: [Notifications]
+      summary: Register a Web Push subscription
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [endpoint, keys]
+              properties:
+                endpoint: { type: string, format: uri }
+                keys:
+                  type: object
+                  properties:
+                    p256dh: { type: string }
+                    auth: { type: string }
+      responses:
+        '200':
+          description: Subscription saved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+    delete:
+      tags: [Notifications]
+      summary: Remove a Web Push subscription
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                endpoint: { type: string, format: uri }
+      responses:
+        '200':
+          description: Subscription removed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+  /api/push/test:
+    post:
+      tags: [Notifications]
+      summary: Send a test notification to your devices
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      responses:
+        '200':
+          description: Test notification dispatched
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  sent: { type: integer }
+  /api/calls:
+    get:
+      tags: [Calls]
+      summary: Call history for your conversations
+      responses:
+        '200':
+          description: Recent calls
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  calls: { type: array, items: { $ref: '#/components/schemas/CallHistoryItem' } }
+  /api/reports:
+    post:
+      tags: [Reports]
+      summary: Report a member or a message
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [targetType, reason]
+              properties:
+                targetType: { type: string, enum: [USER, MESSAGE] }
+                targetUserId: { type: string, description: Required when targetType is USER }
+                messageId: { type: string, description: Required when targetType is MESSAGE }
+                reason: { type: string, minLength: 2, maxLength: 80 }
+                details: { type: string, maxLength: 1000 }
+      responses:
+        '201':
+          description: Report submitted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  report:
+                    type: object
+                    properties:
+                      id: { type: string }
+                      status: { type: string, enum: [OPEN, RESOLVED, DISMISSED] }
+                      createdAt: { type: string, format: date-time }
+        '409':
+          description: Already reported within 24 hours (`ALREADY_REPORTED`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          description: Validation error or self-report (`SELF_REPORT`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/admin/stats:
+    get:
+      tags: [Admin]
+      summary: Platform statistics, seven-day activity series and system health
+      responses:
+        '200':
+          description: Dashboard data
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  stats:
+                    type: object
+                    properties:
+                      users:
+                        type: object
+                        properties:
+                          total: { type: integer }
+                          active: { type: integer }
+                          suspended: { type: integer }
+                          deactivated: { type: integer }
+                          verified: { type: integer }
+                          new7d: { type: integer }
+                          online: { type: integer }
+                      messages:
+                        type: object
+                        properties:
+                          total: { type: integer }
+                          today: { type: integer }
+                      conversations:
+                        type: object
+                        properties:
+                          direct: { type: integer }
+                          groups: { type: integer }
+                          total: { type: integer }
+                      calls:
+                        type: object
+                        properties:
+                          total: { type: integer }
+                          today: { type: integer }
+                      reports:
+                        type: object
+                        properties:
+                          open: { type: integer }
+                          total: { type: integer }
+                      friendRequests:
+                        type: object
+                        properties:
+                          pending: { type: integer }
+                      files:
+                        type: object
+                        properties:
+                          count: { type: integer }
+                          totalBytes: { type: integer }
+                          byPurpose: { type: array, items: { type: object } }
+                  series:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        date: { type: string, format: date }
+                        users: { type: integer }
+                        messages: { type: integer }
+                  health:
+                    type: object
+                    properties:
+                      status: { type: string, enum: [operational, degraded] }
+                      databaseLatencyMs: { type: number }
+                      uptimeSeconds: { type: integer }
+                      memoryUsedMb: { type: integer }
+                      nodeVersion: { type: string }
+                      environment: { type: string }
+                      storageDriver: { type: string }
+                      storageHealthy: { type: boolean }
+                      mailMode: { type: string }
+                      pushConfigured: { type: boolean }
+                      redisConfigured: { type: boolean }
+                      clamavConfigured: { type: boolean }
+                      socketConnections: { type: integer }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/admin/users:
+    get:
+      tags: [Admin]
+      summary: List and search members
+      parameters:
+        - name: page
+          in: query
+          schema: { type: integer, default: 1 }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 15, maximum: 50 }
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: role
+          in: query
+          schema: { type: string, enum: [USER, MODERATOR, ADMIN] }
+        - name: status
+          in: query
+          schema: { type: string, enum: [ACTIVE, SUSPENDED, DEACTIVATED] }
+      responses:
+        '200':
+          description: Paginated members
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  users: { type: array, items: { $ref: '#/components/schemas/AdminUser' } }
+                  page: { type: integer }
+                  limit: { type: integer }
+                  total: { type: integer }
+                  totalPages: { type: integer }
+  /api/admin/users/{id}:
+    patch:
+      tags: [Admin]
+      summary: Moderate a member account
+      description: |
+        Moderators can act on regular member accounts only. Only administrators can change roles, and nobody can
+        suspend, deactivate or change the role of their own account. Suspending or deactivating revokes every session.
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: { type: string, enum: [SUSPEND, DEACTIVATE, ACTIVATE, VERIFY_EMAIL, CHANGE_ROLE, FORCE_LOGOUT] }
+                reason: { type: string, maxLength: 300 }
+                role: { type: string, enum: [USER, MODERATOR, ADMIN], description: Required for CHANGE_ROLE }
+      responses:
+        '200':
+          description: Updated member
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/AdminUser' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422':
+          description: Blocked by a safety rule (`SELF_ACTION`, `LAST_ADMIN`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/admin/reports:
+    get:
+      tags: [Admin]
+      summary: Review the report queue
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [OPEN, RESOLVED, DISMISSED] }
+        - name: page
+          in: query
+          schema: { type: integer, default: 1 }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 15, maximum: 50 }
+      responses:
+        '200':
+          description: Paginated reports with reporter, target and message context
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  reports: { type: array, items: { $ref: '#/components/schemas/AdminReport' } }
+                  page: { type: integer }
+                  limit: { type: integer }
+                  total: { type: integer }
+                  totalPages: { type: integer }
+  /api/admin/reports/{id}:
+    patch:
+      tags: [Admin]
+      summary: Resolve, dismiss or reopen a report
+      description: When a report moves out of OPEN for the first time the reporter receives a notification.
+      parameters:
+        - { $ref: '#/components/parameters/CsrfToken' }
+        - { $ref: '#/components/parameters/IdPath' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [OPEN, RESOLVED, DISMISSED] }
+                resolutionNote: { type: string, maxLength: 600 }
+      responses:
+        '200':
+          description: Report updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  report:
+                    type: object
+                    properties:
+                      id: { type: string }
+                      status: { type: string, enum: [OPEN, RESOLVED, DISMISSED] }
+                      resolutionNote: { type: string, nullable: true }
+                      reviewedAt: { type: string, format: date-time, nullable: true }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/admin/settings:
+    get:
+      tags: [Admin]
+      summary: Read platform settings
+      responses:
+        '200':
+          description: Current platform settings and the server upload cap
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  settings: { $ref: '#/components/schemas/PlatformSettings' }
+                  maxUploadMbCap: { type: integer }
+    patch:
+      tags: [Admin]
+      summary: Update platform settings (administrators only)
+      parameters: [{ $ref: '#/components/parameters/CsrfToken' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlatformSettings' }
+      responses:
+        '200':
+          description: Updated settings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  settings: { $ref: '#/components/schemas/PlatformSettings' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422':
+          description: Validation error or nothing to update (`NO_CHANGES`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /api/admin/security-events:
+    get:
+      tags: [Admin]
+      summary: Browse the security audit log
+      parameters:
+        - name: severity
+          in: query
+          schema: { type: string, enum: [INFO, WARNING, CRITICAL] }
+        - name: type
+          in: query
+          schema: { type: string }
+        - name: page
+          in: query
+          schema: { type: integer, default: 1 }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 25, maximum: 100 }
+      responses:
+        '200':
+          description: Paginated security events
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  events: { type: array, items: { $ref: '#/components/schemas/SecurityEvent' } }
+                  page: { type: integer }
+                  limit: { type: integer }
+                  total: { type: integer }
+                  totalPages: { type: integer }
+  /api/admin/storage:
+    get:
+      tags: [Admin]
+      summary: Storage usage by category, owner and recent files
+      responses:
+        '200':
+          description: Storage insights
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total:
+                    type: object
+                    properties:
+                      count: { type: integer }
+                      bytes: { type: integer }
+                  byPurpose:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        purpose: { type: string, enum: [AVATAR, GROUP_AVATAR, ATTACHMENT] }
+                        count: { type: integer }
+                        bytes: { type: integer }
+                  topOwners:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        owner:
+                          type: object
+                          properties:
+                            id: { type: string }
+                            name: { type: string }
+                            username: { type: string }
+                        count: { type: integer }
+                        bytes: { type: integer }
+                  recentFiles:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        name: { type: string }
+                        mimeType: { type: string }
+                        size: { type: integer }
+                        purpose: { type: string }
+                        createdAt: { type: string, format: date-time }
+                        owner:
+                          type: object
+                          properties:
+                            id: { type: string }
+                            name: { type: string }
+                            username: { type: string }
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: veyra_session
+      description: Opaque session cookie set by register or login (httpOnly, SameSite=Lax).
+  parameters:
+    CsrfToken:
+      name: X-CSRF-Token
+      in: header
+      required: true
+      description: Per-session CSRF token returned by register, login or `GET /api/auth/me`.
+      schema: { type: string }
+    IdPath:
+      name: id
+      in: path
+      required: true
+      schema: { type: string }
+    UserIdPath:
+      name: userId
+      in: path
+      required: true
+      schema: { type: string }
+  responses:
+    Unauthorized:
+      description: Not signed in or the session has expired (`UNAUTHENTICATED`, `SESSION_EXPIRED`)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: Not allowed (`FORBIDDEN`, `CSRF_INVALID`, `ORIGIN_NOT_ALLOWED`, `ACCOUNT_SUSPENDED`, …)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: Resource not found (`NOT_FOUND`, `CONVERSATION_NOT_FOUND`, …)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: The request conflicts with the current state of the resource
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ValidationError:
+      description: Request validation failed (`VALIDATION_ERROR`)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Maintenance:
+      description: Platform is in maintenance mode (`MAINTENANCE`)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string, example: VALIDATION_ERROR }
+            message: { type: string, example: The request could not be processed. }
+            details: { type: object, nullable: true }
+    Settings:
+      type: object
+      properties:
+        messageNotifications: { type: boolean }
+        friendRequestNotifications: { type: boolean }
+        groupNotifications: { type: boolean }
+        mentionNotifications: { type: boolean }
+        notificationSound: { type: boolean }
+        browserNotifications: { type: boolean }
+        lastSeenVisibility: { type: string, enum: [EVERYONE, CONTACTS, NOBODY] }
+        profilePhotoVisibility: { type: string, enum: [EVERYONE, CONTACTS, NOBODY] }
+        whoCanMessage: { type: string, enum: [EVERYONE, CONTACTS] }
+        readReceipts: { type: boolean }
+    User:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        username: { type: string }
+        email: { type: string, format: email, description: Only returned for your own account }
+        bio: { type: string, nullable: true }
+        role: { type: string, enum: [USER, MODERATOR, ADMIN] }
+        status: { type: string, enum: [ACTIVE, SUSPENDED, DEACTIVATED] }
+        emailVerified: { type: boolean }
+        avatarUrl: { type: string, nullable: true }
+        online: { type: boolean }
+        lastSeenAt: { type: string, format: date-time, nullable: true }
+        isContact: { type: boolean }
+        requestId: { type: string, nullable: true }
+        requestDirection: { type: string, enum: [incoming, outgoing], nullable: true }
+        mutualCount: { type: integer }
+        blockedByMe: { type: boolean }
+        blockedMe: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        settings: { $ref: '#/components/schemas/Settings' }
+    Session:
+      type: object
+      properties:
+        id: { type: string }
+        ipAddress: { type: string, nullable: true }
+        userAgent: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+        lastActiveAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        isCurrent: { type: boolean }
+    FriendRequest:
+      type: object
+      properties:
+        id: { type: string }
+        direction: { type: string, enum: [incoming, outgoing] }
+        status: { type: string, enum: [PENDING, ACCEPTED, REJECTED, CANCELLED] }
+        createdAt: { type: string, format: date-time }
+        user: { $ref: '#/components/schemas/User' }
+    Invitation:
+      type: object
+      properties:
+        id: { type: string }
+        code: { type: string }
+        url: { type: string }
+        email: { type: string, nullable: true }
+        uses: { type: integer }
+        maxUses: { type: integer, nullable: true }
+        expiresAt: { type: string, format: date-time, nullable: true }
+        revokedAt: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
+        valid: { type: boolean }
+        expired: { type: boolean }
+        exhausted: { type: boolean }
+    Reaction:
+      type: object
+      properties:
+        emoji: { type: string }
+        count: { type: integer }
+        userIds: { type: array, items: { type: string } }
+    Attachment:
+      type: object
+      properties:
+        id: { type: string }
+        fileId: { type: string }
+        kind: { type: string, enum: [IMAGE, VIDEO, AUDIO, DOCUMENT] }
+        fileName: { type: string }
+        mimeType: { type: string }
+        size: { type: integer }
+        width: { type: integer, nullable: true }
+        height: { type: integer, nullable: true }
+        url: { type: string }
+        thumbnailUrl: { type: string, nullable: true }
+    UploadFile:
+      type: object
+      properties:
+        id: { type: string }
+        fileName: { type: string }
+        mimeType: { type: string }
+        size: { type: integer }
+        kind: { type: string, enum: [IMAGE, VIDEO, AUDIO, DOCUMENT] }
+        url: { type: string }
+        thumbnailUrl: { type: string, nullable: true }
+        width: { type: integer, nullable: true }
+        height: { type: integer, nullable: true }
+        scanStatus: { type: string, enum: [PENDING, CLEAN, INFECTED, SKIPPED, ERROR] }
+    Message:
+      type: object
+      properties:
+        id: { type: string }
+        conversationId: { type: string }
+        senderId: { type: string }
+        sender:
+          type: object
+          nullable: true
+          properties:
+            id: { type: string }
+            name: { type: string }
+            username: { type: string }
+            avatarUrl: { type: string, nullable: true }
+        type: { type: string, enum: [TEXT, SYSTEM] }
+        content: { type: string, nullable: true }
+        clientMessageId: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        editedAt: { type: string, format: date-time, nullable: true }
+        deletedAt: { type: string, format: date-time, nullable: true }
+        pinnedAt: { type: string, format: date-time, nullable: true }
+        pinnedById: { type: string, nullable: true }
+        forwarded: { type: boolean }
+        replyTo:
+          type: object
+          nullable: true
+          properties:
+            id: { type: string }
+            senderId: { type: string }
+            senderName: { type: string }
+            content: { type: string, nullable: true }
+            type: { type: string, enum: [TEXT, SYSTEM] }
+            deleted: { type: boolean }
+            attachmentKind: { type: string, nullable: true }
+            fileName: { type: string, nullable: true }
+        attachments: { type: array, items: { $ref: '#/components/schemas/Attachment' } }
+        reactions: { type: array, items: { $ref: '#/components/schemas/Reaction' } }
+        receipts:
+          type: object
+          properties:
+            total: { type: integer }
+            delivered: { type: integer }
+            read: { type: integer }
+        status: { type: string, enum: [sent, delivered, read] }
+    Conversation:
+      type: object
+      properties:
+        id: { type: string }
+        type: { type: string, enum: [DIRECT, GROUP] }
+        name: { type: string }
+        description: { type: string, nullable: true }
+        avatarUrl: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+        lastMessageAt: { type: string, format: date-time }
+        lastMessage:
+          type: object
+          nullable: true
+          properties:
+            id: { type: string }
+            senderId: { type: string }
+            senderName: { type: string }
+            preview: { type: string }
+            type: { type: string, enum: [TEXT, SYSTEM] }
+            createdAt: { type: string, format: date-time }
+            deletedAt: { type: string, format: date-time, nullable: true }
+            attachmentKind: { type: string, nullable: true }
+        isPinned: { type: boolean }
+        isMuted: { type: boolean }
+        unreadCount: { type: integer }
+        role: { type: string, enum: [MEMBER, ADMIN, OWNER] }
+        lastReadAt: { type: string, format: date-time }
+        otherUser: { $ref: '#/components/schemas/User' }
+        group:
+          type: object
+          nullable: true
+          properties:
+            id: { type: string }
+            name: { type: string }
+            description: { type: string, nullable: true }
+            avatarFileId: { type: string, nullable: true }
+            onlyAdminsCanEdit: { type: boolean }
+            onlyAdminsCanAddMembers: { type: boolean }
+        memberCount: { type: integer }
+        createdById: { type: string }
+    GroupMember:
+      allOf:
+        - $ref: '#/components/schemas/User'
+        - type: object
+          properties:
+            role: { type: string, enum: [MEMBER, ADMIN, OWNER] }
+            joinedAt: { type: string, format: date-time }
+    Notification:
+      type: object
+      properties:
+        id: { type: string }
+        type:
+          type: string
+          enum: [MESSAGE, MENTION, FRIEND_REQUEST, FRIEND_ACCEPTED, ADDED_TO_GROUP, GROUP_INVITE, MISSED_CALL, REPORT_UPDATE, SYSTEM]
+        title: { type: string }
+        body: { type: string }
+        data: { type: object, nullable: true }
+        readAt: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
+    CallHistoryItem:
+      type: object
+      properties:
+        id: { type: string }
+        conversationId: { type: string }
+        type: { type: string, enum: [VOICE, VIDEO] }
+        status: { type: string, enum: [RINGING, ONGOING, ENDED, DECLINED, MISSED, CANCELLED] }
+        direction: { type: string, enum: [outgoing, incoming] }
+        createdAt: { type: string, format: date-time }
+        answeredAt: { type: string, format: date-time, nullable: true }
+        endedAt: { type: string, format: date-time, nullable: true }
+        durationSeconds: { type: integer }
+        initiator:
+          type: object
+          properties:
+            id: { type: string }
+            name: { type: string }
+            username: { type: string }
+            avatarUrl: { type: string, nullable: true }
+        conversation:
+          type: object
+          properties:
+            id: { type: string }
+            name: { type: string }
+            avatarUrl: { type: string, nullable: true }
+            isGroup: { type: boolean }
+        participants:
+          type: array
+          items:
+            type: object
+            properties:
+              state: { type: string }
+              user:
+                type: object
+                properties:
+                  id: { type: string }
+                  name: { type: string }
+                  username: { type: string }
+                  avatarUrl: { type: string, nullable: true }
+    AdminUser:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        username: { type: string }
+        email: { type: string }
+        bio: { type: string, nullable: true }
+        role: { type: string, enum: [USER, MODERATOR, ADMIN] }
+        status: { type: string, enum: [ACTIVE, SUSPENDED, DEACTIVATED] }
+        emailVerified: { type: boolean }
+        emailVerifiedAt: { type: string, format: date-time, nullable: true }
+        avatarUrl: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+        lastSeenAt: { type: string, format: date-time, nullable: true }
+        online: { type: boolean }
+        messageCount: { type: integer }
+        fileCount: { type: integer }
+        storageBytes: { type: integer }
+    AdminReport:
+      type: object
+      properties:
+        id: { type: string }
+        targetType: { type: string, enum: [USER, MESSAGE] }
+        reason: { type: string }
+        details: { type: string, nullable: true }
+        status: { type: string, enum: [OPEN, RESOLVED, DISMISSED] }
+        createdAt: { type: string, format: date-time }
+        reviewedAt: { type: string, format: date-time, nullable: true }
+        resolutionNote: { type: string, nullable: true }
+        reporter:
+          type: object
+          properties:
+            id: { type: string }
+            name: { type: string }
+            username: { type: string }
+            avatarUrl: { type: string, nullable: true }
+        reviewer:
+          type: object
+          nullable: true
+          properties:
+            id: { type: string }
+            name: { type: string }
+            username: { type: string }
+            avatarUrl: { type: string, nullable: true }
+            role: { type: string, enum: [USER, MODERATOR, ADMIN] }
+        targetUser:
+          type: object
+          nullable: true
+          properties:
+            id: { type: string }
+            name: { type: string }
+            username: { type: string }
+            avatarUrl: { type: string, nullable: true }
+        message:
+          type: object
+          nullable: true
+          properties:
+            id: { type: string }
+            content: { type: string, nullable: true }
+            type: { type: string, enum: [TEXT, SYSTEM] }
+            deletedAt: { type: string, format: date-time, nullable: true }
+            createdAt: { type: string, format: date-time }
+            sender:
+              type: object
+              properties:
+                id: { type: string }
+                name: { type: string }
+                username: { type: string }
+                avatarUrl: { type: string, nullable: true }
+            conversationId: { type: string }
+            conversationName: { type: string }
+    PlatformSettings:
+      type: object
+      properties:
+        registrationEnabled: { type: boolean }
+        maintenanceMode: { type: boolean }
+        maintenanceMessage: { type: string, minLength: 5, maxLength: 300 }
+        maxUploadMb: { type: integer, minimum: 1 }
+        allowGroupCreation: { type: boolean }
+        groupCallsEnabled: { type: boolean }
+    SecurityEvent:
+      type: object
+      properties:
+        id: { type: string }
+        type: { type: string, example: LOGIN_SUCCESS }
+        severity: { type: string, enum: [INFO, WARNING, CRITICAL] }
+        ipAddress: { type: string, nullable: true }
+        userAgent: { type: string, nullable: true }
+        metadata: { type: object, nullable: true }
+        createdAt: { type: string, format: date-time }
+        user:
+          type: object
+          nullable: true
+          properties:
+            id: { type: string }
+            name: { type: string }
+            username: { type: string }
+        actor:
+          type: object
+          nullable: true
+          properties:
+            id: { type: string }
+            name: { type: string }
+            username: { type: string }

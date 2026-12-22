@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+coverage/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Local runtime data (embedded PostgreSQL, test storage, uploads, mail outbox)
+.local/
+server/storage/
+server/data/
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Leftover duplicate copy of project config (not part of the canonical repo)
+siem_veyra/
+
+# Local agent memory / project notes
+.workbuddy-ai/

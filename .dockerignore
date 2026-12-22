@@ -1,0 +1,26 @@
+# Dependencies and build output are produced inside the image
+node_modules
+dist
+coverage
+
+# Local runtime data and secrets
+.local
+server/storage
+server/data
+.env
+.env.*
+!.env.example
+
+# Not needed in the image
+.git
+.gitignore
+tests
+vitest.config.ts
+README.md
+Dockerfile
+docker-compose.yml
+.dockerignore
+*.log
+.vscode
+.idea
+.workbuddy-ai

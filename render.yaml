@@ -1,0 +1,89 @@
+# Render Blueprint for the Veyra backend (Express + Socket.IO + PostgreSQL).
+# Deploy with: Render Dashboard -> New -> Blueprint -> connect Siem607Yirgalem/veyra
+# The Vercel frontend proxies /api/* and /socket.io/* here, so the browser
+# always sees a single origin and session cookies stay SameSite=Lax.
+services:
+  - type: web
+    name: veyra-api
+    runtime: node
+    plan: free
+    region: oregon
+    healthCheckPath: /api/health
+    buildCommand: npm ci && npm run db:generate && npm run build:server && npm run db:deploy
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 4000
+      - key: DATABASE_URL
+        fromDatabase:
+          name: veyra-db
+          property: connectionString
+      # Set these to your real Vercel domain(s) after the first frontend deploy.
+      - key: APP_URL
+        value: https://veyra-api.onrender.com
+      - key: CLIENT_URL
+        value: https://veyra.vercel.app
+      - key: EXTRA_ALLOWED_ORIGINS
+        value: ""
+      # HTTPS + proxy: required for secure cookies behind Render's TLS terminator.
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: TRUST_PROXY
+        value: "1"
+      # Render's local disk is ephemeral; use S3-compatible storage in production.
+      - key: STORAGE_DRIVER
+        value: s3
+      - key: S3_REGION
+        value: auto
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_ENDPOINT
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: S3_FORCE_PATH_STYLE
+        value: "false"
+      # Optional: email, Web Push, Redis, malware scanning, TURN.
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: CLAMAV_HOST
+        sync: false
+      - key: TURN_URL
+        sync: false
+      - key: TURN_USERNAME
+        sync: false
+      - key: TURN_CREDENTIAL
+        sync: false
+      # Change these before seeding any real users.
+      - key: SEED_ADMIN_EMAIL
+        sync: false
+      - key: SEED_ADMIN_PASSWORD
+        sync: false
+      - key: SEED_DEMO_PASSWORD
+        sync: false
+
+databases:
+  - name: veyra-db
+    plan: free
+    databaseName: veyra
+    user: veyra

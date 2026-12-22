@@ -1,0 +1,17 @@
+{
+  "name": "Veyra — Conversations, beautifully connected",
+  "short_name": "Veyra",
+  "description": "Private chats, groups, calls and effortless file sharing in a beautifully calm interface.",
+  "start_url": "/app",
+  "display": "standalone",
+  "background_color": "#F3F1ED",
+  "theme_color": "#5A4FEA",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
